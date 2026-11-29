@@ -410,9 +410,14 @@ class RealTimeSignDetector:
         self.cooldown_seconds = 1.8
 
         # ── 1. Resolve Model & Configuration ──
-        self.model_path, self.active_config = resolve_active_model()
-        if model_path:
-            self.model_path = model_path
+        if model_path and "v2" in str(model_path).lower() and Path("model_config_v2.json").exists():
+            with open("model_config_v2.json", "r") as f:
+                self.active_config = json.load(f)
+            self.model_path = str(model_path)
+        else:
+            self.model_path, self.active_config = resolve_active_model()
+            if model_path:
+                self.model_path = model_path
 
         self.feature_version = self.active_config["version"]
         self.feature_dim = self.active_config["input_dim"]
