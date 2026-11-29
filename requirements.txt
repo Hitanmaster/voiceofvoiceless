@@ -1,19 +1,28 @@
+# ==============================================================================
+# Voice of the Voiceless — Python Dependencies
+# Tested in .venv on Python/Windows with torch 2.15, mediapipe 0.10.21, gradio 6.32
+# ==============================================================================
+
 # Core Deep Learning & Computer Vision
 torch>=2.0.0
 mediapipe==0.10.21
-opencv-python>=4.8.0
-numpy>=1.24.0,<2.0.0
+opencv-python>=4.8.0,<4.12.0   # <4.12 keeps NumPy <2.0 compatibility
+numpy>=1.24.0,<2.0.0            # MediaPipe requires NumPy 1.x
+protobuf>=4.25.3,<4.26.0        # Required by MediaPipe 0.10.x
 
-# Metrics & plots (evaluate_model.py)
+# Evaluation, Metrics & Dataset Processing (evaluate_model.py, vaksetu/)
 scikit-learn>=1.3.0
 matplotlib>=3.7.0
 seaborn>=0.12.0
+pandas>=2.0.0
+h5py>=3.9.0
 
-# Speech & UI
+# Speech Output & Web UI (unified_detector*.py, app.py)
 pyttsx3>=2.90
+pywin32>=306; sys_platform == "win32"
 gradio>=4.0.0
 
-# Video Download & Utilities
+# Video Download & Utilities (download_isl_videos.py, colab_*.py)
 yt-dlp>=2024.0.0
 imageio-ffmpeg>=0.4.9
 tqdm>=4.66.0
