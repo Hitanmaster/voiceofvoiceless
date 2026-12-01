@@ -4,4 +4,6 @@ __pycache__/
 videos/
 *.mp4
 *.part
-.freebuff/
+.freebuff/
+.gradio/
+
