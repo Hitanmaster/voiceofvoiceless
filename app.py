@@ -1,3 +1,4 @@
+import argparse
 import os
 import json
 import cv2
@@ -9,6 +10,25 @@ from record_my_signs import STARTER_SIGNS, format_clip_progress, process_video_c
 
 # Initialize the detector
 detector = RealTimeSignDetector()
+
+
+def predict_live_frame(frame_rgb):
+    """Process one live webcam frame from Gradio streaming and return annotated RGB + sentence."""
+    if frame_rgb is None:
+        return None, ""
+    frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+    annotated_bgr = detector.process_frame(frame_bgr)
+    annotated_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
+    sentence_text = " ".join(detector.sentence) if detector.sentence else "Perform a sign (~1.5s)..."
+    return annotated_rgb, sentence_text
+
+
+def reset_live_detector():
+    detector.sequence_buffer.clear()
+    detector.prediction_history.clear()
+    detector.sentence.clear()
+    detector.last_predicted_sign = None
+    return "Buffer & sentence cleared."
 
 def predict_video(video_path):
     if not video_path:
@@ -70,6 +90,32 @@ with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate")) as
         """
     )
     
+    with gr.Tab("🔴 Live Webcam Detection"):
+        gr.Markdown(
+            "Click the camera icon below to stream your webcam live with real-time landmark tracking and sign recognition."
+        )
+        with gr.Row():
+            with gr.Column():
+                live_cam = gr.Image(
+                    sources=["webcam"],
+                    streaming=True,
+                    type="numpy",
+                    webcam_options=gr.WebcamOptions(mirror=True),
+                    label="Live Webcam Input",
+                )
+            with gr.Column():
+                live_out = gr.Image(type="numpy", label="Live Landmark Tracking & Prediction")
+                live_sentence = gr.Textbox(label="Recognized Sentence", interactive=False)
+                btn_live_clear = gr.Button("Clear Sentence / Reset Buffer")
+
+        live_cam.stream(
+            predict_live_frame,
+            inputs=[live_cam],
+            outputs=[live_out, live_sentence],
+            stream_every=0.1,
+        )
+        btn_live_clear.click(reset_live_detector, inputs=[], outputs=[live_sentence])
+
     with gr.Tab("📹 Video File Translation"):
         with gr.Row():
             with gr.Column():
@@ -124,11 +170,13 @@ with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate")) as
                 rec_video_in = gr.Video(
                     sources=["webcam", "upload"],
                     format="mp4",
+                    include_audio=False,
+                    webcam_options=gr.WebcamOptions(mirror=True),
                     label="Record Webcam or Upload Clip (~1.5s)",
                 )
                 btn_save_clip = gr.Button("Validate & Save Clip", variant="primary")
             with gr.Column():
-                rec_preview = gr.Video(label="Landmark Tracking Preview")
+                rec_preview = gr.Video(label="Landmark Tracking Preview", format="mp4")
                 rec_status = gr.Textbox(label="Validation & Save Status", interactive=False)
                 with gr.Accordion("Recorded Clip Progress", open=False):
                     rec_progress = gr.Markdown(value=format_clip_progress())
@@ -166,4 +214,11 @@ with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate")) as
         )
 
 if __name__ == "__main__":
-    demo.launch(server_name="0.0.0.0", share=False)
+    parser = argparse.ArgumentParser(description="SignLanguageAI Gradio Web UI")
+    parser.add_argument(
+        "--no-share",
+        action="store_true",
+        help="Disable Gradio HTTPS share link (note: mobile browsers require HTTPS for webcam).",
+    )
+    args = parser.parse_args()
+    demo.launch(server_name="0.0.0.0", share=not args.no_share)

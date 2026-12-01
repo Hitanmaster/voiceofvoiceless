@@ -109,13 +109,28 @@ def sanitize_sign_name(sign: str) -> str:
     return cleaned
 
 
-def create_holistic() -> mp.solutions.holistic.Holistic:
+def create_holistic(
+    static_image_mode: bool = False,
+    min_detection_confidence: float = 0.45,
+    min_tracking_confidence: float = 0.45,
+) -> mp.solutions.holistic.Holistic:
     """Create MediaPipe Holistic matching unified_detector.py settings."""
     return mp.solutions.holistic.Holistic(
-        min_detection_confidence=0.5,
-        min_tracking_confidence=0.5,
+        static_image_mode=static_image_mode,
+        min_detection_confidence=min_detection_confidence,
+        min_tracking_confidence=min_tracking_confidence,
         model_complexity=1,
     )
+
+
+def _resize_for_holistic(frame: np.ndarray, max_dim: int = 720) -> np.ndarray:
+    """Downscale oversized phone/4K frames while preserving aspect ratio."""
+    h, w = frame.shape[:2]
+    longest = max(h, w)
+    if longest <= max_dim:
+        return frame
+    scale = max_dim / float(longest)
+    return cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
 
 
 def draw_holistic_landmarks(frame: np.ndarray, results) -> None:
@@ -193,8 +208,8 @@ def resample_base_frames(frames: List[np.ndarray], target_frames: int = DEFAULT_
 def validate_clip(
     base_seq: np.ndarray,
     sign: str,
-    min_hand_ratio: float = 0.80,
-    max_mid_gap: int = 6,
+    min_hand_ratio: float = 0.55,
+    max_mid_gap: int = 10,
 ) -> Tuple[bool, float, str]:
     """
     Validate a (T, 253) clip before saving.
@@ -369,6 +384,76 @@ def delete_last_clip(sign: str, output_dir: str | Path = DEFAULT_OUTPUT_DIR) -> 
     return clip_id
 
 
+def _extract_video_features(
+    raw_frames: List[np.ndarray],
+    extract_fn,
+    static_image_mode: bool = False,
+    min_conf: float = 0.45,
+) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+    """Run Holistic over BGR frames and return (base_features, annotated_frames)."""
+    base_features: List[np.ndarray] = []
+    annotated_frames: List[np.ndarray] = []
+    with create_holistic(
+        static_image_mode=static_image_mode,
+        min_detection_confidence=min_conf,
+        min_tracking_confidence=min_conf,
+    ) as holistic:
+        for frame in raw_frames:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            rgb.flags.writeable = False
+            results = holistic.process(rgb)
+            rgb.flags.writeable = True
+
+            base_features.append(extract_fn(results))
+            vis = frame.copy()
+            draw_holistic_landmarks(vis, results)
+            annotated_frames.append(vis)
+    return base_features, annotated_frames
+
+
+def _trim_to_active_window(
+    base_features: List[np.ndarray],
+    raw_frames: List[np.ndarray],
+    annotated_frames: List[np.ndarray],
+    target_frames: int,
+    fps: float,
+) -> Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]:
+    """Crop leading/trailing no-hand frames so longer clips isolate the actual sign."""
+    flags = [1 if hands_visible(f) else 0 for f in base_features]
+    total = len(flags)
+    if total == 0 or sum(flags) == 0:
+        return base_features, raw_frames, annotated_frames
+
+    visible_idx = [i for i, ok in enumerate(flags) if ok]
+    start = max(0, visible_idx[0] - 2)
+    end = min(total, visible_idx[-1] + 3)
+    span_flags = flags[start:end]
+
+    # If the span from first-to-last visible hand is reasonably dense, keep it directly.
+    if len(span_flags) >= min(20, total) and (sum(span_flags) / len(span_flags)) >= 0.55:
+        return base_features[start:end], raw_frames[start:end], annotated_frames[start:end]
+
+    # Otherwise pick the ~1.5s window with the most hand-visible frames.
+    win_len = min(total, max(target_frames, int(round(fps * 1.5))))
+    if win_len >= total:
+        return base_features, raw_frames, annotated_frames
+
+    cur_sum = sum(flags[:win_len])
+    best_sum = cur_sum
+    best_start = 0
+    for i in range(1, total - win_len + 1):
+        cur_sum += flags[i + win_len - 1] - flags[i - 1]
+        if cur_sum > best_sum:
+            best_sum = cur_sum
+            best_start = i
+    best_end = best_start + win_len
+    return (
+        base_features[best_start:best_end],
+        raw_frames[best_start:best_end],
+        annotated_frames[best_start:best_end],
+    )
+
+
 def process_video_clip(
     video_path: str,
     sign: str,
@@ -379,7 +464,7 @@ def process_video_clip(
     background: str = "normal",
     mirror: bool = True,
     target_frames: int = DEFAULT_WINDOW_FRAMES,
-    min_raw_frames: int = 20,
+    min_raw_frames: int = 15,
     notes: str = "",
 ) -> Tuple[bool, str, Optional[str]]:
     """
@@ -402,39 +487,42 @@ def process_video_clip(
     if not fps or fps <= 1.0 or fps > 120.0:
         fps = 30.0
 
-    extract = get_feature_extractor(3)
     raw_frames: List[np.ndarray] = []
-    annotated_frames: List[np.ndarray] = []
-    base_features: List[np.ndarray] = []
-
-    with create_holistic() as holistic:
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            if mirror:
-                frame = cv2.flip(frame, 1)
-            raw_frames.append(frame.copy())
-
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            rgb.flags.writeable = False
-            results = holistic.process(rgb)
-            rgb.flags.writeable = True
-
-            feat = extract(results)
-            base_features.append(feat)
-
-            vis = frame.copy()
-            draw_holistic_landmarks(vis, results)
-            annotated_frames.append(vis)
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        frame = _resize_for_holistic(frame)
+        if mirror:
+            frame = cv2.flip(frame, 1)
+        raw_frames.append(frame)
 
     cap.release()
 
-    if len(base_features) < min_raw_frames:
+    if len(raw_frames) < min_raw_frames:
         return (
             False,
-            f"Rejected — video too short ({len(base_features)} frames, need >= {min_raw_frames}). Hold the sign for ~1.5 seconds.",
+            f"Rejected — video too short ({len(raw_frames)} frames, need >= {min_raw_frames}). Hold the sign for ~1.5 seconds.",
             None,
+        )
+
+    extract = get_feature_extractor(3)
+    base_features, annotated_frames = _extract_video_features(
+        raw_frames, extract, static_image_mode=False, min_conf=0.45
+    )
+
+    # Fallback: if tracking mode lost fast-moving hands in a non-idle clip, retry per-frame detection.
+    if sign_clean != "idle":
+        vis_count = sum(1 for f in base_features if hands_visible(f))
+        if vis_count < max(10, int(0.45 * min(len(base_features), target_frames))):
+            base_static, ann_static = _extract_video_features(
+                raw_frames, extract, static_image_mode=True, min_conf=0.35
+            )
+            if sum(1 for f in base_static if hands_visible(f)) > vis_count:
+                base_features, annotated_frames = base_static, ann_static
+
+        base_features, raw_frames, annotated_frames = _trim_to_active_window(
+            base_features, raw_frames, annotated_frames, target_frames=target_frames, fps=fps
         )
 
     base_seq = resample_base_frames(base_features, target_frames=target_frames)
@@ -445,7 +533,11 @@ def process_video_clip(
     write_mp4(annotated_frames, preview_file, fps=fps)
 
     if not accepted:
-        return False, f"{msg} Try again.", str(preview_file)
+        return (
+            False,
+            f"{msg} Keep hands clearly inside the frame for ~1.5s and ensure good lighting.",
+            str(preview_file),
+        )
 
     # Keep the exact frames matching base_seq if resampled, or full raw_frames if exact
     if len(raw_frames) != target_frames:
